@@ -1,38 +1,52 @@
 # ============================================================================
-# Lumina Studio — Production Container for Google Cloud Run
-# Supports FastAPI + WebSockets (Gemini 3.8 Live) + ffmpeg (Gemini Omni 1.1 Flash)
+# Modernality — Production Multi-Stage Container (Non-Root, Scaled Workers)
+# Target: Cloud Run / Railway / Kubernetes (100k-DAU horizontal scaling)
 # ============================================================================
-FROM python:3.13-slim
+FROM python:3.13-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+FROM python:3.13-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8080 \
-    HOST=0.0.0.0
+    HOST=0.0.0.0 \
+    WEB_CONCURRENCY=2 \
+    APP_ENV=production
 
 WORKDIR /app
 
-# Install system dependencies (ffmpeg for Gemini Omni 1.1 Flash video audio processing)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     curl \
     ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system appgroup \
+    && useradd --system --gid appgroup --home-dir /app --shell /usr/sbin/nologin appuser
 
-# Install uv for fast, deterministic dependency installation
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+COPY --from=builder /app/.venv /app/.venv
+ENV PATH="/app/.venv/bin:$PATH"
 
-# Copy dependency definitions first for layer caching
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
-
-# Copy application source
 COPY backend ./backend
 COPY frontend ./frontend
 COPY main.py ./
 
-# Ensure writable data directories for non-root execution on Cloud Run
-RUN mkdir -p /app/data/uploads /app/data/media /app/data/kits && chmod -R 777 /app/data
+RUN mkdir -p /app/data/uploads /app/data/media /app/data/kits \
+    && chown -R appuser:appgroup /app/data
+
+USER appuser
 
 EXPOSE 8080
 
-CMD ["uv", "run", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8080", "--ws", "websockets"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:${PORT}/health || exit 1
+
+CMD ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port ${PORT} --workers ${WEB_CONCURRENCY} --ws websockets --proxy-headers"]

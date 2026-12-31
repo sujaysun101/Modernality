@@ -18,10 +18,12 @@ Handles:
 import base64
 import csv
 import io
+import ipaddress
 import json
 import mimetypes
 import os
 import re
+import socket
 import tempfile
 import urllib.parse
 import zipfile
@@ -34,6 +36,98 @@ from pypdf import PdfReader
 import docx
 import pptx
 import openpyxl
+
+
+MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
+MAX_REDIRECT_HOPS = 5
+MAX_ZIP_ENTRIES = 100
+MAX_ZIP_TOTAL_BYTES = 50 * 1024 * 1024
+MAX_ZIP_DEPTH = 2
+
+
+def _is_disallowed_ip(addr: str) -> bool:
+    """Returns True if an IP literal is non-public (loopback, private, link-local, etc.)."""
+    ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def validate_public_url(url: str) -> str:
+    """Rejects non-HTTP(S) schemes, credentials, and URLs resolving to non-public IPs."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme: {parsed.scheme or 'none'}")
+    if parsed.username or parsed.password:
+        raise ValueError("URLs must not contain embedded credentials")
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        raise ValueError("URL is missing a hostname")
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError(f"Blocked internal host: {host}")
+
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        resolved_ips = [host]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise ValueError(f"Could not resolve hostname '{host}': {exc}") from exc
+        resolved_ips = list({info[4][0] for info in infos})
+        if not resolved_ips:
+            raise ValueError(f"Hostname '{host}' did not resolve to any address")
+
+    for ip_str in resolved_ips:
+        if _is_disallowed_ip(ip_str):
+            raise ValueError(f"Blocked non-public address resolved for '{host}'")
+    return url
+
+
+def _host_matches(netloc_or_host: str, domain: str) -> bool:
+    """Exact domain or subdomain match (prevents evil-youtube.com spoofing)."""
+    host = urllib.parse.urlsplit(f"//{netloc_or_host}").hostname or ""
+    host = host.lower().rstrip(".")
+    return host == domain or host.endswith(f".{domain}")
+
+
+async def _fetch_public_url(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: Dict[str, str] | None = None,
+    max_bytes: int = MAX_DOWNLOAD_BYTES,
+) -> Tuple[bytes, httpx.Headers, str]:
+    """Fetches a public URL with per-hop SSRF validation and a strict streaming byte cap."""
+    current = validate_public_url(url)
+    for _ in range(MAX_REDIRECT_HOPS + 1):
+        async with client.stream("GET", current, headers=headers, follow_redirects=False) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("location")
+                if not location:
+                    raise ValueError("Redirect response missing Location header")
+                next_url = urllib.parse.urljoin(current, location)
+                current = validate_public_url(next_url)
+                continue
+            resp.raise_for_status()
+            declared_len = resp.headers.get("content-length")
+            if declared_len and declared_len.isdigit() and int(declared_len) > max_bytes:
+                raise ValueError(f"Remote resource exceeds {max_bytes // (1024 * 1024)} MB limit")
+            chunks: List[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Remote resource exceeded {max_bytes // (1024 * 1024)} MB limit during download")
+                chunks.append(chunk)
+            return b"".join(chunks), resp.headers, str(resp.url)
+    raise ValueError(f"Too many redirects (max {MAX_REDIRECT_HOPS})")
 
 
 TEXT_EXTENSIONS = {
@@ -267,11 +361,26 @@ def extract_image_bytes(data: bytes, filename: str, ext: str) -> IngestedItem:
     )
 
 
-def extract_single_file_bytes(data: bytes, filename: str, upload_dir: Path) -> List[IngestedItem]:
-    """Dispatches a file's raw bytes to the appropriate extractor (including recursive ZIP handling)."""
+def extract_single_file_bytes(
+    data: bytes,
+    filename: str,
+    upload_dir: Path,
+    _depth: int = 0,
+    _state: Dict[str, int] | None = None,
+) -> List[IngestedItem]:
+    """Dispatches a file's raw bytes to the appropriate extractor (including bounded recursive ZIP handling)."""
     ext = Path(filename).suffix.lower()
+    state = _state if _state is not None else {"entries": 0, "bytes": 0}
 
     if ext == ".zip":
+        if _depth >= MAX_ZIP_DEPTH:
+            return [
+                IngestedItem(
+                    source_name=filename,
+                    source_type="ZIP Archive",
+                    extracted_text=f"[Skipped nested ZIP {filename}: max nesting depth {MAX_ZIP_DEPTH} reached]",
+                )
+            ]
         items: List[IngestedItem] = []
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -282,11 +391,48 @@ def extract_single_file_bytes(data: bytes, filename: str, upload_dir: Path) -> L
                     # Skip macOS resource forks or hidden git/node_modules
                     if "__MACOSX" in inner_name or "/." in inner_name or inner_name.startswith("."):
                         continue
-                    if info.file_size > 500 * 1024 * 1024:
-                        continue
-                    inner_bytes = zf.read(info.filename)
+                    state["entries"] += 1
+                    if state["entries"] > MAX_ZIP_ENTRIES:
+                        items.append(
+                            IngestedItem(
+                                source_name=filename,
+                                source_type="ZIP Archive",
+                                extracted_text=f"[Stopped unpacking ZIP {filename}: exceeded {MAX_ZIP_ENTRIES} file limit]",
+                            )
+                        )
+                        break
+                    remaining = MAX_ZIP_TOTAL_BYTES - state["bytes"]
+                    if remaining <= 0 or info.file_size > remaining:
+                        items.append(
+                            IngestedItem(
+                                source_name=f"{filename} -> {inner_name}",
+                                source_type="ZIP Archive",
+                                extracted_text=f"[Skipped {inner_name}: exceeds {MAX_ZIP_TOTAL_BYTES // (1024 * 1024)} MB uncompressed limit]",
+                            )
+                        )
+                        break
+                    with zf.open(info, "r") as member:
+                        inner_bytes = member.read(remaining + 1)
+                    if len(inner_bytes) > remaining:
+                        items.append(
+                            IngestedItem(
+                                source_name=f"{filename} -> {inner_name}",
+                                source_type="ZIP Archive",
+                                extracted_text=f"[Skipped {inner_name}: uncompressed stream exceeded {MAX_ZIP_TOTAL_BYTES // (1024 * 1024)} MB limit]",
+                            )
+                        )
+                        break
+                    state["bytes"] += len(inner_bytes)
                     display_name = f"{filename} -> {inner_name}"
-                    items.extend(extract_single_file_bytes(inner_bytes, display_name, upload_dir))
+                    items.extend(
+                        extract_single_file_bytes(
+                            inner_bytes,
+                            display_name,
+                            upload_dir,
+                            _depth=_depth + 1,
+                            _state=state,
+                        )
+                    )
         except Exception as e:
             items.append(
                 IngestedItem(
@@ -355,18 +501,19 @@ def extract_youtube_video_id(url: str) -> str | None:
     """Extracts the 11-character YouTube video ID from any standard YouTube link."""
     parsed = urllib.parse.urlparse(url)
     host = parsed.netloc.lower()
-    if "youtu.be" in host:
+    if _host_matches(host, "youtu.be"):
         vid = parsed.path.lstrip("/").split("/")[0]
-        return vid if len(vid) >= 10 else None
-    if "youtube.com" in host:
+        return vid if len(vid) >= 10 and re.fullmatch(r"[A-Za-z0-9_-]{10,20}", vid) else None
+    if _host_matches(host, "youtube.com"):
         if parsed.path == "/watch":
             qs = urllib.parse.parse_qs(parsed.query)
             v_list = qs.get("v")
-            if v_list:
+            if v_list and re.fullmatch(r"[A-Za-z0-9_-]{10,20}", v_list[0]):
                 return v_list[0]
         for prefix in ("/embed/", "/shorts/", "/v/", "/live/"):
             if parsed.path.startswith(prefix):
-                return parsed.path[len(prefix):].split("/")[0].split("?")[0]
+                vid = parsed.path[len(prefix):].split("/")[0].split("?")[0]
+                return vid if re.fullmatch(r"[A-Za-z0-9_-]{10,20}", vid) else None
     return None
 
 
@@ -384,27 +531,30 @@ async def ingest_youtube_url(url: str) -> IngestedItem:
     description = ""
 
     # Fetch oEmbed + page metadata for title and description
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
         try:
-            oembed_resp = await client.get(
-                f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json"
+            obytes, _, _ = await _fetch_public_url(
+                client,
+                f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json",
+                max_bytes=1 * 1024 * 1024,
             )
-            if oembed_resp.status_code == 200:
-                odata = oembed_resp.json()
-                title = odata.get("title", title)
-                author = odata.get("author_name", "")
+            odata = json.loads(obytes.decode("utf-8", errors="replace"))
+            title = odata.get("title", title)
+            author = odata.get("author_name", "")
         except Exception:
             pass
 
         try:
-            page_resp = await client.get(
+            pbytes, _, _ = await _fetch_public_url(
+                client,
                 f"https://www.youtube.com/watch?v={video_id}",
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                max_bytes=5 * 1024 * 1024,
             )
-            if page_resp.status_code == 200:
-                desc_match = re.search(r'"shortDescription":"((?:\\.|[^"\\])*)"', page_resp.text)
-                if desc_match:
-                    description = bytes(desc_match.group(1), "utf-8").decode("unicode_escape", errors="replace")
+            page_text = pbytes.decode("utf-8", errors="replace")
+            desc_match = re.search(r'"shortDescription":"((?:\\.|[^"\\])*)"', page_text)
+            if desc_match:
+                description = bytes(desc_match.group(1), "utf-8").decode("unicode_escape", errors="replace")
         except Exception:
             pass
 
@@ -471,15 +621,15 @@ async def ingest_google_drive_url(url: str, upload_dir: Path) -> List[IngestedIt
         export_url = f"https://drive.google.com/uc?export=download&id={resource_id}"
         expected_ext = ""
 
-    async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=25.0, follow_redirects=False) as client:
         try:
-            resp = await client.get(
+            raw_bytes, resp_headers, _ = await _fetch_public_url(
+                client,
                 export_url,
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
             )
-            resp.raise_for_status()
-            content_type = resp.headers.get("content-type", "").lower()
-            content_disp = resp.headers.get("content-disposition", "")
+            content_type = resp_headers.get("content-type", "").lower()
+            content_disp = resp_headers.get("content-disposition", "")
 
             filename = f"google_drive_{resource_id or 'asset'}{expected_ext}"
             fname_match = re.search(r'filename\*?=["\']?(?:UTF-8\'\')?([^"\';]+)', content_disp)
@@ -501,7 +651,7 @@ async def ingest_google_drive_url(url: str, upload_dir: Path) -> List[IngestedIt
                 else:
                     filename += ".txt"
 
-            return extract_single_file_bytes(resp.content, filename, upload_dir)
+            return extract_single_file_bytes(raw_bytes, filename, upload_dir)
         except Exception as e:
             return [
                 IngestedItem(
@@ -517,35 +667,44 @@ async def ingest_web_url(url: str, upload_dir: Path) -> List[IngestedItem]:
     url = url.strip()
     if not url:
         return []
-    if not url.startswith(("http://", "https://")):
+    parsed_initial = urllib.parse.urlparse(url)
+    if parsed_initial.scheme and parsed_initial.scheme not in ("http", "https"):
+        return [
+            IngestedItem(
+                source_name=url,
+                source_type="Web Link",
+                extracted_text=f"[Blocked URL scheme '{parsed_initial.scheme}': only http/https URLs are supported]",
+            )
+        ]
+    if not parsed_initial.scheme:
         url = "https://" + url
 
     parsed = urllib.parse.urlparse(url)
     host = parsed.netloc.lower()
 
-    if "youtube.com" in host or "youtu.be" in host:
+    if _host_matches(host, "youtube.com") or _host_matches(host, "youtu.be"):
         return [await ingest_youtube_url(url)]
 
-    if "drive.google.com" in host or "docs.google.com" in host:
+    if _host_matches(host, "drive.google.com") or _host_matches(host, "docs.google.com"):
         return await ingest_google_drive_url(url, upload_dir)
 
     # Check if direct file link (.pdf, .docx, .png, etc.)
     path_ext = Path(parsed.path).suffix.lower()
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
         try:
-            resp = await client.get(
+            raw_bytes, resp_headers, _ = await _fetch_public_url(
+                client,
                 url,
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LuminaTutor/1.0"},
             )
-            resp.raise_for_status()
-            ctype = resp.headers.get("content-type", "").lower()
+            ctype = resp_headers.get("content-type", "").lower()
 
             if path_ext in {".pdf", ".docx", ".pptx", ".xlsx", ".zip", ".png", ".jpg", ".jpeg"} or "application/pdf" in ctype:
                 fname = Path(parsed.path).name or ("downloaded_document.pdf" if "pdf" in ctype else "downloaded_asset")
-                return extract_single_file_bytes(resp.content, fname, upload_dir)
+                return extract_single_file_bytes(raw_bytes, fname, upload_dir)
 
             # Parse HTML article
-            soup = BeautifulSoup(resp.text, "html.parser")
+            soup = BeautifulSoup(raw_bytes.decode("utf-8", errors="replace"), "html.parser")
             for tag in soup(["script", "style", "noscript", "nav", "footer", "header", "aside"]):
                 tag.decompose()
             page_title = soup.title.string.strip() if (soup.title and soup.title.string) else url

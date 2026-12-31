@@ -43,6 +43,24 @@ variable "container_image" {
   default     = "us-docker.pkg.dev/cloudrun/container/hello"
 }
 
+variable "allowed_origins" {
+  description = "Allowed CORS origins for GCS media bucket and Cloud Run API"
+  type        = list(string)
+  default     = ["https://modernality.app"]
+}
+
+variable "min_instances" {
+  description = "Minimum warm Cloud Run instances"
+  type        = number
+  default     = 1
+}
+
+variable "max_instances" {
+  description = "Maximum autoscaled Cloud Run instances"
+  type        = number
+  default     = 50
+}
+
 provider "google" {
   project = var.project_id
   region  = var.region
@@ -56,9 +74,9 @@ resource "google_storage_bucket" "lumina_media" {
   force_destroy               = false
 
   cors {
-    origin          = ["*"]
+    origin          = var.allowed_origins
     method          = ["GET", "HEAD", "PUT", "POST", "OPTIONS"]
-    response_header = ["*"]
+    response_header = ["Content-Type", "Authorization", "X-Request-ID"]
     max_age_seconds = 3600
   }
 }
@@ -123,8 +141,8 @@ resource "google_cloud_run_v2_service" "lumina_service" {
     session_affinity = true
 
     scaling {
-      min_instance_count = 0
-      max_instance_count = 5
+      min_instance_count = var.min_instances
+      max_instance_count = var.max_instances
     }
 
     containers {

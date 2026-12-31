@@ -26,6 +26,7 @@ from backend.gcp_storage import GoogleCloudBackend
 from backend.gemini_service import LIVE_VOICE_MODEL, GeminiTutorService
 from backend.ingestion import IngestedItem, extract_single_file_bytes, ingest_web_url
 from backend.postgres_db import PostgresStudyDatabase
+from backend.routes_auth import router as auth_router
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -51,6 +52,7 @@ for d in (DATA_DIR, UPLOAD_DIR, MEDIA_DIR, KITS_DIR, FRONTEND_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Modernality — AI Study Studio", version="3.1.0")
+app.include_router(auth_router)
 
 ALLOWED_ORIGINS = [
     origin.strip()
@@ -60,16 +62,20 @@ ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 
+ALLOWED_ORIGIN_REGEX = os.environ.get("ALLOWED_ORIGIN_REGEX", "").strip() or None
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_origin_regex=r"https://.*\.run\.app",
+    allow_origin_regex=ALLOWED_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
 
-MAX_UPLOAD_FILE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB per file limit for large textbooks & videos
+MAX_UPLOAD_FILE_BYTES = int(
+    os.environ.get("MAX_UPLOAD_FILE_BYTES", str(200 * 1024 * 1024))
+)  # 200 MB default cap (override via env)
 SAFE_KIT_ID_RE = re.compile(r"^kit_[a-zA-Z0-9_-]{4,40}$")
 
 

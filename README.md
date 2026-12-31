@@ -34,6 +34,7 @@ Capture any problem via **Screen Capture**, **Clipboard Paste (`Ctrl+V`)**, **Im
 ## Security & Data Isolation
 - **Local-First Storage**: Uploaded files and Study Kits are stored locally in `data/` (excluded via `.gitignore`) with strict path-traversal and upload-size validation.
 - **Hardened HTTP Headers**: Enforces `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on API responses.
+- **Ingestion SSRF & Archive Guards**: External URL fetching validates every DNS resolution and redirect hop against loopback, private, link-local, multicast, and reserved IP ranges (including IPv4-mapped IPv6), enforces exact domain matching for YouTube/Google Drive links, caps streamed downloads at 25 MB, and bounds recursive ZIP unpacking (100 entries, 50 MB total uncompressed, depth 2).
 
 ---
 
