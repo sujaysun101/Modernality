@@ -26,6 +26,7 @@ from backend.gcp_storage import GoogleCloudBackend
 from backend.gemini_service import LIVE_VOICE_MODEL, GeminiTutorService
 from backend.ingestion import IngestedItem, extract_single_file_bytes, ingest_web_url
 from backend.postgres_db import PostgresStudyDatabase
+from backend.routes_auth import router as auth_router
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -51,6 +52,7 @@ for d in (DATA_DIR, UPLOAD_DIR, MEDIA_DIR, KITS_DIR, FRONTEND_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Modernality — AI Study Studio", version="3.1.0")
+app.include_router(auth_router)
 
 ALLOWED_ORIGINS = [
     origin.strip()
